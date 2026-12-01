@@ -394,6 +394,128 @@ static bool IsInGameMenuCursorVisible() {
     return false;
 }
 
+// -----------------------------------------------------------------------------
+// マウス視点制御（内部オイラー角 +0x10/+0x14 直接制御・感度・スムーズ加速・Pitch±89°クランプ）
+// -----------------------------------------------------------------------------
+static float g_mouseSensitivity = 1.0f;
+static ULONGLONG g_lastSettingsLoadTime = 0;
+
+static bool g_camRotInitialized = false;
+static float g_camYaw = 0.0f;   // [-PI, PI]
+static float g_camPitch = 0.0f; // [-MAX_PITCH, MAX_PITCH]
+static bool g_wasMenuCursorVisible = false;
+
+static float WrapAnglePI(float a) {
+    const float PI = 3.14159265f;
+    const float TWO_PI = 6.28318530f;
+    while (a > PI) a -= TWO_PI;
+    while (a < -PI) a += TWO_PI;
+    return a;
+}
+
+static float WrapAngle2PI(float a) {
+    const float TWO_PI = 6.28318530f;
+    while (a >= TWO_PI) a -= TWO_PI;
+    while (a < 0.0f) a += TWO_PI;
+    return a;
+}
+
+static void WriteEulerAndQuatToDebugCam(float yaw, float pitch) {
+    if (!g_debugCamAddr) return;
+    SafeWrite(g_debugCamAddr + 0x10, WrapAngle2PI(yaw));
+    SafeWrite(g_debugCamAddr + 0x14, WrapAngle2PI(pitch));
+
+    float cy = std::cos(yaw * 0.5f), sy = std::sin(yaw * 0.5f);
+    float cp = std::cos(pitch * 0.5f), sp = std::sin(pitch * 0.5f);
+    SafeWrite(g_debugCamAddr + 0x50, cy * cp);
+    SafeWrite(g_debugCamAddr + 0x54, cy * sp);
+    SafeWrite(g_debugCamAddr + 0x58, sy * cp);
+    SafeWrite(g_debugCamAddr + 0x5C, -sy * sp);
+}
+
+static void LoadMouseSettingsIfNeeded(ULONGLONG now, bool force = false) {
+    if (!force && (now - g_lastSettingsLoadTime < 500)) return;
+    g_lastSettingsLoadTime = now;
+
+    char appData[MAX_PATH] = {0};
+    DWORD len = GetEnvironmentVariableA("APPDATA", appData, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return;
+
+    char iniPath[MAX_PATH] = {0};
+    snprintf(iniPath, sizeof(iniPath), "%s\\TruckerWalkAround\\settings.ini", appData);
+
+    FILE* fp = fopen(iniPath, "r");
+    if (!fp) return;
+
+    char line[128] = {0};
+    while (fgets(line, sizeof(line), fp)) {
+        const char* p = line;
+        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+            p += 3;
+        }
+        while (*p == ' ' || *p == '\t') ++p;
+        if (_strnicmp(p, "Sensitivity=", 12) == 0) {
+            float sens = (float)atof(p + 12);
+            if (sens < 0.50f) sens = 0.50f;
+            if (sens > 2.00f) sens = 2.00f;
+            g_mouseSensitivity = sens;
+            break;
+        }
+    }
+    fclose(fp);
+}
+
+static void SyncCameraRotationFromEuler() {
+    if (!g_debugCamAddr) return;
+    float rawYaw = 0.0f, rawPitch = 0.0f;
+    SafeRead(g_debugCamAddr + 0x10, &rawYaw);
+    SafeRead(g_debugCamAddr + 0x14, &rawPitch);
+
+    const float MAX_PITCH = 89.0f * 3.14159265f / 180.0f;
+    g_camYaw = WrapAnglePI(rawYaw);
+    g_camPitch = WrapAnglePI(rawPitch);
+    if (g_camPitch < -MAX_PITCH) g_camPitch = -MAX_PITCH;
+    if (g_camPitch > MAX_PITCH) g_camPitch = MAX_PITCH;
+
+    WriteEulerAndQuatToDebugCam(g_camYaw, g_camPitch);
+
+    g_camRotInitialized = true;
+}
+
+static void ProcessWalkCameraRotation(float dt, ULONGLONG now) {
+    (void)dt;
+    LoadMouseSettingsIfNeeded(now, false);
+    if (!g_debugCamAddr) return;
+
+    if (IsInGameMenuCursorVisible()) {
+        g_wasMenuCursorVisible = true;
+        return;
+    }
+
+    if (g_wasMenuCursorVisible || !g_camRotInitialized) {
+        g_wasMenuCursorVisible = false;
+        SyncCameraRotationFromEuler();
+        return;
+    }
+
+    float rawYaw = 0.0f, rawPitch = 0.0f;
+    SafeRead(g_debugCamAddr + 0x10, &rawYaw);
+    SafeRead(g_debugCamAddr + 0x14, &rawPitch);
+
+    float deltaYaw = WrapAnglePI(rawYaw - g_camYaw);
+    float deltaPitch = WrapAnglePI(rawPitch - g_camPitch);
+
+    float scale = g_mouseSensitivity;
+    g_camYaw = WrapAnglePI(g_camYaw + deltaYaw * scale);
+
+    const float MAX_PITCH = 89.0f * 3.14159265f / 180.0f;
+    g_camPitch += deltaPitch * scale;
+    if (g_camPitch < -MAX_PITCH) g_camPitch = -MAX_PITCH;
+    if (g_camPitch > MAX_PITCH) g_camPitch = MAX_PITCH;
+
+    WriteEulerAndQuatToDebugCam(g_camYaw, g_camPitch);
+}
+
 static void TelemetryParkingBrakeCallback(const scs_string_t, const scs_u32_t, const scs_value_t* const value, const scs_context_t) {
     if (value && value->type == SCS_VALUE_TYPE_bool) {
         g_parkingBrakeOn = (value->value_bool != 0);
@@ -1569,6 +1691,40 @@ static bool ReadCvarBoolValue(uintptr_t cvarAddr, bool* outVal) {
     return true;
 }
 
+static bool ReadCvarFloatValue(uintptr_t cvarAddr, float* outVal) {
+    if (!cvarAddr || !outVal) return false;
+    uintptr_t node = cvarAddr;
+    for (int depth = 0; depth < 8; ++depth) {
+        uintptr_t nextNode = 0;
+        if (!SafeRead(node + 0x120, &nextNode) || !nextNode) break;
+        node = nextNode;
+    }
+    uint8_t ssoFlag = 0;
+    if (!SafeRead(node + 0xA1, &ssoFlag)) return false;
+
+    uintptr_t strAddr = 0;
+    if (ssoFlag != 0) {
+        if (!SafeRead(node + 0x28, &strAddr) || !strAddr) return false;
+    } else {
+        strAddr = node + 0xB1;
+    }
+
+    char buf[32] = { 0 };
+    for (size_t i = 0; i < sizeof(buf) - 1; ++i) {
+        char c = 0;
+        if (!SafeRead(strAddr + i, &c)) break;
+        buf[i] = c;
+        if (c == '\0') break;
+    }
+    if (buf[0] == '\0') return false;
+
+    char* endPtr = nullptr;
+    double v = strtod(buf, &endPtr);
+    if (endPtr == buf) return false;
+    *outVal = (float)v;
+    return true;
+}
+
 static bool WriteCvarStringValue(uintptr_t cvarAddr, const char* valStr) {
     if (!cvarAddr || !valStr) return false;
     uintptr_t vtable = 0;
@@ -1729,6 +1885,8 @@ static void EnterWalkMode() {
         SafeWrite(g_debugCamAddr + 0x58, qy);
         SafeWrite(g_debugCamAddr + 0x5C, qz);
     }
+    LoadMouseSettingsIfNeeded(GetTickCount64(), true);
+    g_camRotInitialized = false;
     TruckerLog("[EnterWalk] Step 4: Slot 0 への書き込み完了\n");
 
     // focus2 初期値設定 & フック有効化
@@ -1785,8 +1943,18 @@ static scs_telemetry_unregister_from_event_t g_unregisterEventFn = nullptr;
 static void TelemetryFrameStartCallback(const scs_event_t event, const void* const event_info, const scs_context_t context) {
     if (!g_running) return;
 
+    static uint64_t s_lastRotTime = 0;
+    uint64_t now = GetTickCount64();
+    float dt = (s_lastRotTime == 0) ? 0.016f : (float)(now - s_lastRotTime) / 1000.0f;
+    if (dt > 0.1f) dt = 0.1f;
+    if (dt < 0.001f) dt = 0.001f;
+    s_lastRotTime = now;
+
     if (g_isWalking) {
         UpdateLockedVehicleInputEveryFrame();
+        if (g_debugCamAddr) {
+            ProcessWalkCameraRotation(dt, now);
+        }
     }
 }
 

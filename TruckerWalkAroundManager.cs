@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -29,9 +30,16 @@ namespace TruckerWalkAround
 
         private GroupBox grpGuide;
         private TextBox txtGuide;
+        private GroupBox grpMouse;
+        private Label lblMouseSens;
+        private TrackBar trkMouseSens;
+        private Label lblMouseSensVal;
         private GroupBox grpLog;
         private TextBox txtLog;
         private Button btnClearLog;
+
+        private string settingsFilePath = "";
+        private bool isLoadingSettings = false;
 
         private System.Windows.Forms.Timer logTimer;
         private System.Windows.Forms.Timer processMonitorTimer;
@@ -53,7 +61,12 @@ namespace TruckerWalkAround
         public MainForm()
         {
             this.AutoScaleMode = AutoScaleMode.Dpi;
+            settingsFilePath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "TruckerWalkAround",
+                "settings.ini");
             InitializeComponent();
+            LoadSettings();
             InitLanguage();
             DetectGamesAndInstall();
             InitLogWatcher();
@@ -62,7 +75,7 @@ namespace TruckerWalkAround
 
         private void InitializeComponent()
         {
-            this.Text = "TruckerWalkAround Manager v1.0.2";
+            this.Text = "TruckerWalkAround Manager v1.1.0";
             try
             {
                 string iconPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TWAico.ico");
@@ -73,7 +86,7 @@ namespace TruckerWalkAround
             }
             catch { }
 
-            this.Size = new Size(760, 780);
+            this.Size = new Size(760, 850);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
@@ -143,9 +156,46 @@ namespace TruckerWalkAround
             lblHint.ForeColor = Color.FromArgb(41, 128, 185);
             grpStatus.Controls.Add(lblHint);
 
+            // Mouse Settings Group
+            grpMouse = new GroupBox();
+            grpMouse.Location = new Point(18, 238);
+            grpMouse.Size = new Size(708, 60);
+            grpMouse.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
+            this.Controls.Add(grpMouse);
+
+            lblMouseSens = new Label();
+            lblMouseSens.Location = new Point(15, 24);
+            lblMouseSens.AutoSize = true;
+            lblMouseSens.Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+            grpMouse.Controls.Add(lblMouseSens);
+
+            trkMouseSens = new TrackBar();
+            trkMouseSens.Location = new Point(155, 18);
+            trkMouseSens.Size = new Size(360, 32);
+            trkMouseSens.Minimum = 50;
+            trkMouseSens.Maximum = 200;
+            trkMouseSens.Value = 100;
+            trkMouseSens.TickFrequency = 10;
+            trkMouseSens.SmallChange = 5;
+            trkMouseSens.LargeChange = 10;
+            trkMouseSens.AutoSize = false;
+            trkMouseSens.ValueChanged += (s, e) => {
+                double val = trkMouseSens.Value / 100.0;
+                lblMouseSensVal.Text = val.ToString("0.00", CultureInfo.InvariantCulture) + "x";
+                if (!isLoadingSettings) SaveSettings();
+            };
+            grpMouse.Controls.Add(trkMouseSens);
+
+            lblMouseSensVal = new Label();
+            lblMouseSensVal.Location = new Point(525, 24);
+            lblMouseSensVal.Size = new Size(60, 22);
+            lblMouseSensVal.Font = new Font("Consolas", 10.0f, FontStyle.Bold);
+            lblMouseSensVal.Text = "1.00x";
+            grpMouse.Controls.Add(lblMouseSensVal);
+
             // Guide Group
             grpGuide = new GroupBox();
-            grpGuide.Location = new Point(18, 238);
+            grpGuide.Location = new Point(18, 308);
             grpGuide.Size = new Size(708, 205);
             grpGuide.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
             this.Controls.Add(grpGuide);
@@ -162,7 +212,7 @@ namespace TruckerWalkAround
 
             // Log Group
             grpLog = new GroupBox();
-            grpLog.Location = new Point(18, 455);
+            grpLog.Location = new Point(18, 525);
             grpLog.Size = new Size(708, 265);
             grpLog.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
             this.Controls.Add(grpLog);
@@ -199,6 +249,8 @@ namespace TruckerWalkAround
             if (isJapanese)
             {
                 grpStatus.Text = "ステータス";
+                grpMouse.Text = "マウス視点設定（ゲーム起動中もリアルタイム反映）";
+                lblMouseSens.Text = "マウス感度:";
                 grpGuide.Text = "操作方法ガイド";
                 grpLog.Text = "リアルタイム・コンソールログ";
                 btnClearLog.Text = "クリア";
@@ -220,6 +272,8 @@ namespace TruckerWalkAround
             else
             {
                 grpStatus.Text = "Status";
+                grpMouse.Text = "Mouse Look Settings (Real-time)";
+                lblMouseSens.Text = "Mouse Sensitivity:";
                 grpGuide.Text = "Controls & Keybinds";
                 grpLog.Text = "Real-time Live Console";
                 btnClearLog.Text = "Clear";
@@ -716,6 +770,62 @@ namespace TruckerWalkAround
                 }
                 catch { }
             }
+        }
+
+        private void LoadSettings()
+        {
+            isLoadingSettings = true;
+            try
+            {
+                if (!File.Exists(settingsFilePath))
+                {
+                    SaveSettings();
+                    return;
+                }
+
+                string[] lines = File.ReadAllLines(settingsFilePath);
+                foreach (string rawLine in lines)
+                {
+                    string line = rawLine.Trim();
+                    if (line.StartsWith("Sensitivity=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string valStr = line.Substring("Sensitivity=".Length).Trim();
+                        double val;
+                        if (double.TryParse(valStr, NumberStyles.Float, CultureInfo.InvariantCulture, out val))
+                        {
+                            int trackVal = (int)Math.Round(val * 100.0);
+                            if (trackVal < trkMouseSens.Minimum) trackVal = trkMouseSens.Minimum;
+                            if (trackVal > trkMouseSens.Maximum) trackVal = trkMouseSens.Maximum;
+                            trkMouseSens.Value = trackVal;
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                double val = trkMouseSens.Value / 100.0;
+                lblMouseSensVal.Text = val.ToString("0.00", CultureInfo.InvariantCulture) + "x";
+                isLoadingSettings = false;
+            }
+        }
+
+        private void SaveSettings()
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(settingsFilePath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                double sens = trkMouseSens.Value / 100.0;
+                string content = "[Mouse]\r\n"
+                    + "Sensitivity=" + sens.ToString("0.00", CultureInfo.InvariantCulture) + "\r\n";
+                File.WriteAllText(settingsFilePath, content, new UTF8Encoding(false));
+            }
+            catch { }
         }
 
         [STAThread]
