@@ -34,6 +34,7 @@ namespace TruckerWalkAround
         private Label lblMouseSens;
         private TrackBar trkMouseSens;
         private Label lblMouseSensVal;
+        private CheckBox chkSmoothAccel;
         private GroupBox grpLog;
         private TextBox txtLog;
         private Button btnClearLog;
@@ -75,7 +76,7 @@ namespace TruckerWalkAround
 
         private void InitializeComponent()
         {
-            this.Text = "TruckerWalkAround Manager v1.1.0";
+            this.Text = "TruckerWalkAround Manager v1.1.1";
             try
             {
                 string iconPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TWAico.ico");
@@ -86,7 +87,7 @@ namespace TruckerWalkAround
             }
             catch { }
 
-            this.Size = new Size(760, 850);
+            this.Size = new Size(760, 875);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
@@ -159,7 +160,7 @@ namespace TruckerWalkAround
             // Mouse Settings Group
             grpMouse = new GroupBox();
             grpMouse.Location = new Point(18, 238);
-            grpMouse.Size = new Size(708, 60);
+            grpMouse.Size = new Size(708, 85);
             grpMouse.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
             this.Controls.Add(grpMouse);
 
@@ -172,7 +173,7 @@ namespace TruckerWalkAround
             trkMouseSens = new TrackBar();
             trkMouseSens.Location = new Point(155, 18);
             trkMouseSens.Size = new Size(360, 32);
-            trkMouseSens.Minimum = 50;
+            trkMouseSens.Minimum = 10;
             trkMouseSens.Maximum = 200;
             trkMouseSens.Value = 100;
             trkMouseSens.TickFrequency = 10;
@@ -193,9 +194,19 @@ namespace TruckerWalkAround
             lblMouseSensVal.Text = "1.00x";
             grpMouse.Controls.Add(lblMouseSensVal);
 
+            chkSmoothAccel = new CheckBox();
+            chkSmoothAccel.Location = new Point(15, 54);
+            chkSmoothAccel.Size = new Size(670, 22);
+            chkSmoothAccel.Font = new Font("Segoe UI", 9.0f, FontStyle.Regular);
+            chkSmoothAccel.Checked = true;
+            chkSmoothAccel.CheckedChanged += (s, e) => {
+                if (!isLoadingSettings) SaveSettings();
+            };
+            grpMouse.Controls.Add(chkSmoothAccel);
+
             // Guide Group
             grpGuide = new GroupBox();
-            grpGuide.Location = new Point(18, 308);
+            grpGuide.Location = new Point(18, 333);
             grpGuide.Size = new Size(708, 205);
             grpGuide.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
             this.Controls.Add(grpGuide);
@@ -212,7 +223,7 @@ namespace TruckerWalkAround
 
             // Log Group
             grpLog = new GroupBox();
-            grpLog.Location = new Point(18, 525);
+            grpLog.Location = new Point(18, 550);
             grpLog.Size = new Size(708, 265);
             grpLog.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
             this.Controls.Add(grpLog);
@@ -251,6 +262,7 @@ namespace TruckerWalkAround
                 grpStatus.Text = "ステータス";
                 grpMouse.Text = "マウス視点設定（ゲーム起動中もリアルタイム反映）";
                 lblMouseSens.Text = "マウス感度:";
+                chkSmoothAccel.Text = "さわりはじめ低感度（0.2秒低め → 0.5秒で標準速度へ滑らかに加速）";
                 grpGuide.Text = "操作方法ガイド";
                 grpLog.Text = "リアルタイム・コンソールログ";
                 btnClearLog.Text = "クリア";
@@ -274,6 +286,7 @@ namespace TruckerWalkAround
                 grpStatus.Text = "Status";
                 grpMouse.Text = "Mouse Look Settings (Real-time)";
                 lblMouseSens.Text = "Mouse Sensitivity:";
+                chkSmoothAccel.Text = "Smooth Start Acceleration (Low for 0.2s -> Full speed at 0.5s)";
                 grpGuide.Text = "Controls & Keybinds";
                 grpLog.Text = "Real-time Live Console";
                 btnClearLog.Text = "Clear";
@@ -799,6 +812,11 @@ namespace TruckerWalkAround
                             trkMouseSens.Value = trackVal;
                         }
                     }
+                    else if (line.StartsWith("SmoothAccel=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string valStr = line.Substring("SmoothAccel=".Length).Trim();
+                        chkSmoothAccel.Checked = (valStr != "0");
+                    }
                 }
             }
             catch { }
@@ -822,7 +840,8 @@ namespace TruckerWalkAround
 
                 double sens = trkMouseSens.Value / 100.0;
                 string content = "[Mouse]\r\n"
-                    + "Sensitivity=" + sens.ToString("0.00", CultureInfo.InvariantCulture) + "\r\n";
+                    + "Sensitivity=" + sens.ToString("0.00", CultureInfo.InvariantCulture) + "\r\n"
+                    + "SmoothAccel=" + (chkSmoothAccel.Checked ? "1" : "0") + "\r\n";
                 File.WriteAllText(settingsFilePath, content, new UTF8Encoding(false));
             }
             catch { }

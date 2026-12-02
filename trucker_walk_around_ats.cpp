@@ -398,12 +398,134 @@ static bool IsInGameMenuCursorVisible() {
 // マウス視点制御（内部オイラー角 +0x10/+0x14 直接制御・感度・スムーズ加速・Pitch±89°クランプ）
 // -----------------------------------------------------------------------------
 static float g_mouseSensitivity = 1.0f;
+static bool  g_mouseSmoothAccel = true;
+static float g_mouseMoveElapsed = 0.0f;
+static float g_mouseIdleElapsed = 0.0f;
 static ULONGLONG g_lastSettingsLoadTime = 0;
 
 static bool g_camRotInitialized = false;
 static float g_camYaw = 0.0f;   // [-PI, PI]
 static float g_camPitch = 0.0f; // [-MAX_PITCH, MAX_PITCH]
 static bool g_wasMenuCursorVisible = false;
+
+// TM Real Walk 完全準拠: WS_POPUP 非表示ウィンドウ + 毎フレーム RegisterRawInputDevices 再登録
+static volatile LONG g_rawAccumDx = 0;
+static volatile LONG g_rawAccumDy = 0;
+static HANDLE g_rawInputThread = nullptr;
+static HWND   g_rawInputHwnd   = nullptr;
+static HWND   g_savedGameRawMouseHwnd  = nullptr;
+static DWORD  g_savedGameRawMouseFlags = 0;
+static bool   g_rawMouseOwnedByPlugin  = false;
+static float  g_savedDebugCamSpeed = 10.0f;
+static bool   g_debugCamSpeedFrozen = false;
+
+static void SaveGameRawMouseTargetIfNeeded() {
+    if (g_savedGameRawMouseHwnd) return;
+    UINT count = 0;
+    if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == (UINT)-1 || count == 0) return;
+    if (count > 32) count = 32;
+    RAWINPUTDEVICE devs[32];
+    if (GetRegisteredRawInputDevices(devs, &count, sizeof(RAWINPUTDEVICE)) != (UINT)-1) {
+        for (UINT i = 0; i < count; ++i) {
+            if (devs[i].usUsagePage == 0x01 && devs[i].usUsage == 0x02 && devs[i].hwndTarget != g_rawInputHwnd) {
+                g_savedGameRawMouseHwnd  = devs[i].hwndTarget;
+                g_savedGameRawMouseFlags = devs[i].dwFlags;
+                break;
+            }
+        }
+    }
+}
+
+static void EnsurePluginRawMouseRegistered() {
+    if (!g_rawInputHwnd) return;
+    SaveGameRawMouseTargetIfNeeded();
+    RAWINPUTDEVICE rid;
+    rid.usUsagePage = 0x01;
+    rid.usUsage     = 0x02;
+    rid.dwFlags     = RIDEV_INPUTSINK;
+    rid.hwndTarget  = g_rawInputHwnd;
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+    g_rawMouseOwnedByPlugin = true;
+}
+
+static void RestoreGameRawMouseTarget() {
+    if (!g_rawMouseOwnedByPlugin) return;
+    g_rawMouseOwnedByPlugin = false;
+    if (g_savedGameRawMouseHwnd && IsWindow(g_savedGameRawMouseHwnd)) {
+        RAWINPUTDEVICE rid;
+        rid.usUsagePage = 0x01;
+        rid.usUsage     = 0x02;
+        rid.dwFlags     = g_savedGameRawMouseFlags;
+        rid.hwndTarget  = g_savedGameRawMouseHwnd;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+    }
+}
+
+static LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_INPUT) {
+        UINT dwSize = 0;
+        GetRawInputData((HRAWINPUT)lParam, RID_INPUT, nullptr, &dwSize, sizeof(RAWINPUTHEADER));
+        if (dwSize > 0 && dwSize <= 128) {
+            BYTE buf[128];
+            if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, buf, &dwSize, sizeof(RAWINPUTHEADER)) == dwSize) {
+                RAWINPUT* raw = (RAWINPUT*)buf;
+                if (raw->header.dwType == RIM_TYPEMOUSE && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                    if (g_isWalking && !IsInGameMenuCursorVisible()) {
+                        InterlockedExchangeAdd(&g_rawAccumDx, raw->data.mouse.lLastX);
+                        InterlockedExchangeAdd(&g_rawAccumDy, raw->data.mouse.lLastY);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wParam, lParam);
+}
+
+static DWORD WINAPI RawInputThreadProc(LPVOID) {
+    WNDCLASSA wc = {0};
+    wc.lpfnWndProc = RawInputWndProc;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = "TWA_RawMousePopupClass";
+    RegisterClassA(&wc);
+
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) {
+        TruckerLog("[MouseRaw] WS_POPUP隠しウィンドウ作成失敗\n");
+        return 0;
+    }
+    g_rawInputHwnd = hwnd;
+    TruckerLog("[MouseRaw] WS_POPUP隠しウィンドウ作成成功 (hwnd=0x%llX)\n", (unsigned long long)hwnd);
+
+    MSG msg;
+    while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+
+    RestoreGameRawMouseTarget();
+    DestroyWindow(hwnd);
+    g_rawInputHwnd = nullptr;
+    return 0;
+}
+
+static bool StartRawMouseThread() {
+    if (g_rawInputThread) return true;
+    g_rawInputThread = CreateThread(nullptr, 0, RawInputThreadProc, nullptr, 0, nullptr);
+    return (g_rawInputThread != nullptr);
+}
+
+static void StopRawMouseThread() {
+    RestoreGameRawMouseTarget();
+    if (g_rawInputHwnd) {
+        PostMessageA(g_rawInputHwnd, WM_QUIT, 0, 0);
+    }
+    if (g_rawInputThread) {
+        WaitForSingleObject(g_rawInputThread, 1000);
+        CloseHandle(g_rawInputThread);
+        g_rawInputThread = nullptr;
+    }
+}
 
 static float WrapAnglePI(float a) {
     const float PI = 3.14159265f;
@@ -456,10 +578,11 @@ static void LoadMouseSettingsIfNeeded(ULONGLONG now, bool force = false) {
         while (*p == ' ' || *p == '\t') ++p;
         if (_strnicmp(p, "Sensitivity=", 12) == 0) {
             float sens = (float)atof(p + 12);
-            if (sens < 0.50f) sens = 0.50f;
+            if (sens < 0.10f) sens = 0.10f;
             if (sens > 2.00f) sens = 2.00f;
             g_mouseSensitivity = sens;
-            break;
+        } else if (_strnicmp(p, "SmoothAccel=", 12) == 0) {
+            g_mouseSmoothAccel = (atoi(p + 12) != 0);
         }
     }
     fclose(fp);
@@ -480,36 +603,67 @@ static void SyncCameraRotationFromEuler() {
     WriteEulerAndQuatToDebugCam(g_camYaw, g_camPitch);
 
     g_camRotInitialized = true;
+    g_mouseMoveElapsed = 0.0f;
+    g_mouseIdleElapsed = 0.0f;
 }
 
 static void ProcessWalkCameraRotation(float dt, ULONGLONG now) {
-    (void)dt;
     LoadMouseSettingsIfNeeded(now, false);
     if (!g_debugCamAddr) return;
 
     if (IsInGameMenuCursorVisible()) {
         g_wasMenuCursorVisible = true;
+        RestoreGameRawMouseTarget();
+        InterlockedExchange(&g_rawAccumDx, 0);
+        InterlockedExchange(&g_rawAccumDy, 0);
         return;
     }
 
+    SafeWrite(g_debugCamAddr + 0x1C, 0.0f);
+    EnsurePluginRawMouseRegistered();
+
     if (g_wasMenuCursorVisible || !g_camRotInitialized) {
         g_wasMenuCursorVisible = false;
+        InterlockedExchange(&g_rawAccumDx, 0);
+        InterlockedExchange(&g_rawAccumDy, 0);
         SyncCameraRotationFromEuler();
         return;
     }
 
-    float rawYaw = 0.0f, rawPitch = 0.0f;
-    SafeRead(g_debugCamAddr + 0x10, &rawYaw);
-    SafeRead(g_debugCamAddr + 0x14, &rawPitch);
+    LONG dx = InterlockedExchange(&g_rawAccumDx, 0);
+    LONG dy = InterlockedExchange(&g_rawAccumDy, 0);
 
-    float deltaYaw = WrapAnglePI(rawYaw - g_camYaw);
-    float deltaPitch = WrapAnglePI(rawPitch - g_camPitch);
+    if (dx != 0 || dy != 0) {
+        g_mouseIdleElapsed = 0.0f;
+        g_mouseMoveElapsed += dt;
+    } else {
+        g_mouseIdleElapsed += dt;
+        if (g_mouseIdleElapsed >= 1.0f) {
+            g_mouseMoveElapsed = 0.0f;
+        }
+    }
 
-    float scale = g_mouseSensitivity;
-    g_camYaw = WrapAnglePI(g_camYaw + deltaYaw * scale);
+    float rampMult = 1.0f;
+    if (g_mouseSmoothAccel) {
+        float t = g_mouseMoveElapsed;
+        if (t < 0.2f) {
+            rampMult = 0.30f;
+        } else if (t < 0.5f) {
+            float u = (t - 0.2f) / 0.3f;
+            float smooth = u * u * (3.0f - 2.0f * u);
+            rampMult = 0.30f + 0.70f * smooth;
+        } else {
+            rampMult = 1.0f;
+        }
+    }
+
+    const float BASE_RAD_PER_COUNT = 0.0031f;
+    float scale = BASE_RAD_PER_COUNT * g_mouseSensitivity * rampMult;
+
+    g_camYaw = WrapAnglePI(g_camYaw - (float)dx * scale);
+    g_camPitch -= (float)dy * scale;
 
     const float MAX_PITCH = 89.0f * 3.14159265f / 180.0f;
-    g_camPitch += deltaPitch * scale;
     if (g_camPitch < -MAX_PITCH) g_camPitch = -MAX_PITCH;
     if (g_camPitch > MAX_PITCH) g_camPitch = MAX_PITCH;
 
@@ -1756,6 +1910,7 @@ static void LocateHudCvars() {
 static void HideHudWidgetsAndNotifications() {
     if (!g_cvarLocatorRun) {
         LocateHudCvars();
+    StartRawMouseThread();
     }
     if (g_hudHiddenActive) return;
 
@@ -1914,6 +2069,17 @@ static void EnterWalkMode() {
     // 車両操作系 (Space/WASD等) の入力保持メモリをブランク化 & ウィジェット・通知を非表示化
     LockVehicleInput();
     HideHudWidgetsAndNotifications();
+    if (g_debugCamAddr && !g_debugCamSpeedFrozen) {
+        float curSpd = 10.0f;
+        if (SafeRead(g_debugCamAddr + 0x1C, &curSpd) && curSpd > 0.01f) {
+            g_savedDebugCamSpeed = curSpd;
+        }
+        SafeWrite(g_debugCamAddr + 0x1C, 0.0f);
+        g_debugCamSpeedFrozen = true;
+    }
+    EnsurePluginRawMouseRegistered();
+    InterlockedExchange(&g_rawAccumDx, 0);
+    InterlockedExchange(&g_rawAccumDy, 0);
 
     g_isWalking = true;
     g_walkStartTime = (float)GetTickCount64() / 1000.0f;
@@ -1930,6 +2096,11 @@ static void ExitWalkMode(const char* reason = "ユーザー操作") {
     g_isWalking = false;
     UnlockVehicleInput();
     RestoreHudWidgetsAndNotifications();
+    RestoreGameRawMouseTarget();
+    if (g_debugCamAddr && g_debugCamSpeedFrozen) {
+        SafeWrite(g_debugCamAddr + 0x1C, g_savedDebugCamSpeed);
+        g_debugCamSpeedFrozen = false;
+    }
     DisableSceneFocusHook();
     SwitchCameraSlot(2);
     printf("\n>>> 【歩行モード終了】理由: %s -> 運転席視点に復帰\n", reason);
@@ -2270,6 +2441,7 @@ static DWORD WINAPI WalkThread(LPVOID lpParam) {
     LocateSceneFocusModule();
     LocateInputMixModule();
     LocateHudCvars();
+    StartRawMouseThread();
 
     TruckerLog("[WalkInitThread] 初期化完了: メインループはゲームのFrameEndイベントで同期稼働します (F9キー待機中)...\n");
 
@@ -2328,10 +2500,16 @@ SCS_EXPORT scs_u32_t scs_telemetry_init(const scs_u32_t version, const scs_telem
 }
 
 SCS_EXPORT void scs_telemetry_shutdown(void) {
+    StopRawMouseThread();
     g_running = false;
     __try {
         UnlockVehicleInput();
         RestoreHudWidgetsAndNotifications();
+    RestoreGameRawMouseTarget();
+    if (g_debugCamAddr && g_debugCamSpeedFrozen) {
+        SafeWrite(g_debugCamAddr + 0x1C, g_savedDebugCamSpeed);
+        g_debugCamSpeedFrozen = false;
+    }
         DisableSceneFocusHook();
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 
