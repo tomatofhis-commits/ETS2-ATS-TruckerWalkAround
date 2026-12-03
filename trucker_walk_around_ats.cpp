@@ -1,5 +1,5 @@
 // ==============================================================================
-// WalkFreePhysics.dll - ATS / ETS2 統合歩行プラグイン (完全動的PhysX解決 + 高精度物理統合版)
+// TruckerWalkAround - ATS / ETS2 統合歩行プラグイン (完全動的PhysX解決 + 高精度物理統合版)
 // 
 // 【主な仕様】
 // 1. 完全動的PhysXパイプライン (STAGE 1 ~ STAGE 4):
@@ -14,8 +14,8 @@
 //    - 壁衝突法線 (Normal) を取得し、壁に沿って滑らかに滑る Wall-Slide (v - (v・n)n)
 //    - 時定数 0.06秒の指数平滑補間による滑らかな目線高さ追従
 //
-// 3. 長距離コライダー維持機構 (focus2 + region_query):
-//    - focus2 (scene->vtable[0x178]): エンジンフォーカス座標を歩行者へ常時供給
+// 3. 長距離コライダー維持機構 (SceneFocus + region_query):
+//    - SceneFocus (scene->vtable[0x178]): エンジンフォーカス座標を歩行者へ常時供給
 //    - region_query (box_builder + region_query): 250ms毎に能動的コライダー強制ロード (80m)
 //
 // 4. オリジナル操作性 & 安全機能の完全維持:
@@ -207,7 +207,7 @@ typedef bool (__fastcall *FnPxSceneRaycastNative)(
 );
 
 // -----------------------------------------------------------------------------
-// Scene Focus (focus2) & Region Query 構造体
+// Scene Focus (SceneFocus) & Region Query 構造体
 // -----------------------------------------------------------------------------
 #pragma pack(push, 1)
 struct SceneFocusResultNative {
@@ -292,7 +292,7 @@ static bool  g_wallHit = false;
 static float g_wallDistance = 0.0f;
 static Vec3  g_wallNormal(0.0f, 0.0f, 0.0f);
 
-// focus2 & region_query
+// SceneFocus & region_query
 static uintptr_t g_sceneGlobalPtr = 0;
 static uintptr_t g_focusRoutineTarget = 0;
 static uintptr_t g_boxBuilderTarget = 0;
@@ -1246,7 +1246,7 @@ static uintptr_t GetCameraObjectBySlot(uint32_t slot) {
 }
 
 // -----------------------------------------------------------------------------
-// focus2 & region_query ターゲット解決 (ATS 1.62.1.1 確定アドレス直接バインド)
+// SceneFocus & region_query ターゲット解決 (ATS 1.62.1.1 確定アドレス直接バインド)
 // -----------------------------------------------------------------------------
 static bool GetTextSectionRange(uintptr_t base, uintptr_t* outStart, size_t* outSize) {
     if (!base) return false;
@@ -1330,7 +1330,7 @@ static void LocateSceneFocusModule() {
     uintptr_t textStart = 0;
     size_t textSize = 0;
     if (!GetTextSectionRange(g_gameBase, &textStart, &textSize)) {
-        TruckerLog("[focus2] .text セクションの取得に失敗しました\n");
+        TruckerLog("[SceneFocus] .text セクションの取得に失敗しました\n");
         return;
     }
 
@@ -1360,7 +1360,7 @@ static void LocateSceneFocusModule() {
         g_boxBuilderTarget   = 0;
         g_regionQueryTarget  = 0;
         g_sceneGlobalPtr     = 0;
-        TruckerLog("[focus2] パターンスキャン失敗 (focus=0x%llX, box=0x%llX, query=0x%llX, scene=0x%llX)\n",
+        TruckerLog("[SceneFocus] パターンスキャン失敗 (focus=0x%llX, box=0x%llX, query=0x%llX, scene=0x%llX)\n",
                (unsigned long long)focusRoutine, (unsigned long long)boxBuilder,
                (unsigned long long)regionQuery, (unsigned long long)sceneGlobal);
         return;
@@ -1371,14 +1371,14 @@ static void LocateSceneFocusModule() {
     g_regionQueryTarget  = regionQuery;
     g_sceneGlobalPtr     = sceneGlobal;
 
-    TruckerLog("[focus2] ターゲット解決完了 (focus_routine: +0x%llX, region_query: +0x%llX, scene_global: +0x%llX)\n",
+    TruckerLog("[SceneFocus] ターゲット解決完了 (focus_routine: +0x%llX, region_query: +0x%llX, scene_global: +0x%llX)\n",
            (unsigned long long)(g_focusRoutineTarget - g_gameBase),
            (unsigned long long)(g_regionQueryTarget - g_gameBase),
            (unsigned long long)(g_sceneGlobalPtr - g_gameBase));
 }
 
 // -----------------------------------------------------------------------------
-// focus2 フック関数 (Hooked_SceneFocusRoutine)
+// SceneFocus フック関数 (Hooked_SceneFocusRoutine)
 // -----------------------------------------------------------------------------
 static SceneFocusResultNative* __fastcall Hooked_SceneFocusRoutine(void* scene, SceneFocusResultNative* outResult) {
     if (g_focusHookActive && outResult) {
@@ -1424,7 +1424,7 @@ static bool EnableSceneFocusHook() {
         g_hookedVtableSlot = slot;
         g_focusHookActive = true;
         g_redirectedFocusCalls = 0;
-        TruckerLog("[focus2] エンジンフォーカスを歩行者へリダイレクト開始\n");
+        TruckerLog("[SceneFocus] エンジンフォーカスを歩行者へリダイレクト開始\n");
         return true;
     }
 
@@ -1441,7 +1441,7 @@ static void DisableSceneFocusHook() {
             }
             VirtualProtect(g_hookedVtableSlot, sizeof(void*), oldProtect, &oldProtect);
         }
-        TruckerLog("[focus2] エンジンフォーカスをトラックへ復帰 (リダイレクト回数: %u)\n", g_redirectedFocusCalls);
+        TruckerLog("[SceneFocus] エンジンフォーカスをトラックへ復帰 (リダイレクト回数: %u)\n", g_redirectedFocusCalls);
         g_hookedVtableSlot = nullptr;
         g_originalFocusRoutine = nullptr;
     }
@@ -2044,7 +2044,7 @@ static void EnterWalkMode() {
     g_camRotInitialized = false;
     TruckerLog("[EnterWalk] Step 4: Slot 0 への書き込み完了\n");
 
-    // focus2 初期値設定 & フック有効化
+    // SceneFocus 初期値設定 & フック有効化
     g_hookWalkerFocus.isValid = 1;
     g_hookWalkerFocus.x = warp_x;
     g_hookWalkerFocus.y = warp_y;
@@ -2281,7 +2281,7 @@ static void TelemetryFrameEndCallback(const scs_event_t event, const void* const
         int16_t curSecX = g_spawnSectorX + delta_sx;
         int16_t curSecZ = g_spawnSectorZ + delta_sz;
 
-        // focus2 メモリバッファ更新
+        // SceneFocus メモリバッファ更新
         g_hookWalkerFocus.x = camLocalX;
         g_hookWalkerFocus.y = g_currentPos.y;
         g_hookWalkerFocus.z = camLocalZ;
@@ -2419,7 +2419,7 @@ static void TelemetryFrameEndCallback(const scs_event_t event, const void* const
             if (g_groundValid) sprintf_s(gStr, "%5.2fm", g_cachedGroundY);
             else sprintf_s(gStr, "  LOST");
 
-            TruckerLog("[WalkFree] Pos:(%6.1f, %5.2f, %6.1f) | Sec:[%d,%d] | State:%-6s | Ground:%s | Obs:%-10s | Focus:%u Reg:%u\n",
+            TruckerLog("[Walk] Pos:(%6.1f, %5.2f, %6.1f) | Sec:[%d,%d] | State:%-6s | Ground:%s | Obs:%-10s | Focus:%u Reg:%u\n",
                 g_currentPos.x, g_currentPos.y, g_currentPos.z, curSecX, curSecZ,
                 noclipStr, gStr, wallStr,
                 g_redirectedFocusCalls, g_regionQueryCount);
