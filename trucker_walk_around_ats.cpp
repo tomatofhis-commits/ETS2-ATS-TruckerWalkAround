@@ -408,7 +408,7 @@ static float g_camYaw = 0.0f;   // [-PI, PI]
 static float g_camPitch = 0.0f; // [-MAX_PITCH, MAX_PITCH]
 static bool g_wasMenuCursorVisible = false;
 
-// TM Real Walk 完全準拠: WS_POPUP 非表示ウィンドウ + 毎フレーム RegisterRawInputDevices 再登録
+// Raw Input 直接制御: WS_POPUP 非表示ウィンドウ + 毎フレーム RegisterRawInputDevices 再登録
 static volatile LONG g_rawAccumDx = 0;
 static volatile LONG g_rawAccumDy = 0;
 static HANDLE g_rawInputThread = nullptr;
@@ -847,7 +847,7 @@ static DWORD WINAPI SceneScannerThread(LPVOID) {
 // -----------------------------------------------------------------------------
 // PhysX Raycast (vtable +0x2F0) 実行関数
 // -----------------------------------------------------------------------------
-static bool TMRealWalkRaycastSafe(
+static bool PhysxRaycastSafe(
     void* scene,
     const Vec3& origin,
     const Vec3& unitDir,
@@ -989,7 +989,7 @@ static bool ExecuteGroundRaycastSingle(void* scene, float sx, float sz, float st
         memset(&filterData, 0, sizeof(filterData));
         filterData.flags = 1;
 
-        bool hit = TMRealWalkRaycastSafe(scene, origin, unitDir, 2.5f, &buf, 0x0083, &filterData);
+        bool hit = PhysxRaycastSafe(scene, origin, unitDir, 2.5f, &buf, 0x0083, &filterData);
         if (hit && buf.hasBlock && std::abs(buf.block.normal.y) >= 0.30f) {
             bestGroundY = buf.block.position.y;
             found = true;
@@ -1008,7 +1008,7 @@ static bool ExecuteGroundRaycastSingle(void* scene, float sx, float sz, float st
         memset(&filterData2, 0, sizeof(filterData2));
         filterData2.flags = 2;
 
-        bool hit2 = TMRealWalkRaycastSafe(scene, origin, unitDir, 2.5f, &buf2, 0x0083, &filterData2);
+        bool hit2 = PhysxRaycastSafe(scene, origin, unitDir, 2.5f, &buf2, 0x0083, &filterData2);
         if (hit2 && buf2.hasBlock && buf2.block.distance >= 0.02f && std::abs(buf2.block.normal.y) >= 0.50f) {
             if (!found || buf2.block.position.y > bestGroundY) {
                 bestGroundY = buf2.block.position.y;
@@ -1083,7 +1083,7 @@ static bool ExecuteObstacleRaycast(void* scene, float sx, float sz, float startY
         memset(&filterStatic, 0, sizeof(filterStatic));
         filterStatic.flags = 1; // eSTATIC
 
-        bool hit = TMRealWalkRaycastSafe(scene, origin, unitDir, checkDist, &bufStatic, 0x0083, &filterStatic);
+        bool hit = PhysxRaycastSafe(scene, origin, unitDir, checkDist, &bufStatic, 0x0083, &filterStatic);
         if (hit && bufStatic.hasBlock) {
             bestDist = bufStatic.block.distance;
             bestNormal = bufStatic.block.normal;
@@ -1103,7 +1103,7 @@ static bool ExecuteObstacleRaycast(void* scene, float sx, float sz, float startY
         memset(&filterDynamic, 0, sizeof(filterDynamic));
         filterDynamic.flags = 2; // eDYNAMIC
 
-        bool hit2 = TMRealWalkRaycastSafe(scene, origin, unitDir, checkDist, &bufDynamic, 0x0083, &filterDynamic);
+        bool hit2 = PhysxRaycastSafe(scene, origin, unitDir, checkDist, &bufDynamic, 0x0083, &filterDynamic);
         if (hit2 && bufDynamic.hasBlock) {
             if (!hitFound || bufDynamic.block.distance < bestDist) {
                 bestDist = bufDynamic.block.distance;
@@ -2109,7 +2109,7 @@ static void ExitWalkMode(const char* reason = "ユーザー操作") {
 static scs_telemetry_unregister_from_event_t g_unregisterEventFn = nullptr;
 
 // -----------------------------------------------------------------------------
-// SCS Telemetry frame_end コールバック (メインスレッド同期実行: TM Real Walk準拠)
+// SCS Telemetry frame_end コールバック (メインスレッド同期実行)
 // -----------------------------------------------------------------------------
 static void TelemetryFrameStartCallback(const scs_event_t event, const void* const event_info, const scs_context_t context) {
     if (!g_running) return;
@@ -2159,7 +2159,7 @@ static void TelemetryFrameEndCallback(const scs_event_t event, const void* const
             memset(&filterData, 0, sizeof(filterData));
             filterData.flags = 1;
 
-            bool ok = TMRealWalkRaycastSafe(scene, Vec3(0.0f, 0.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 1.0f, &buf, 0x0003, &filterData);
+            bool ok = PhysxRaycastSafe(scene, Vec3(0.0f, 0.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 1.0f, &buf, 0x0003, &filterData);
             g_pVerifiedScene = scene;
             TruckerLog("[physx] STAGE 3: 物理シーン確定: %p (テストRaycast応答: %d)\n", scene, ok ? 1 : 0);
             break;
